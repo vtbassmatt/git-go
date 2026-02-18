@@ -1,0 +1,188 @@
+#!/bin/zsh
+# git-go: Open the current repo's remote in the browser.
+# Place on $PATH as "git-go" to use as "git go".
+
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: git go [--remote <name>] [--dry-run] [pr]
+
+Open the current repo's remote in the browser.
+
+Commands:
+  pr          Open the "create a pull request" page for the current branch.
+
+Options:
+  --remote <name>   Use <name> instead of origin.
+  --dry-run         Print the URL instead of opening it.
+  --help            Show this help message.
+EOF
+}
+
+# --- Argument parsing ---
+REMOTE_NAME=""
+DRY_RUN=false
+SUBCOMMAND=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --remote)
+            if [[ -z "${2:-}" ]]; then
+                echo "error: --remote requires a name" >&2
+                exit 1
+            fi
+            REMOTE_NAME="$2"
+            shift 2
+            ;;
+        --dry-run)
+            DRY_RUN=true
+            shift
+            ;;
+        --help)
+            usage
+            exit 0
+            ;;
+        pr)
+            SUBCOMMAND="pr"
+            shift
+            ;;
+        *)
+            echo "error: unknown argument: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+# --- Remote resolution ---
+resolve_remote() {
+    if [[ -n "$REMOTE_NAME" ]]; then
+        # Verify the specified remote exists
+        if ! git remote get-url "$REMOTE_NAME" &>/dev/null; then
+            echo "error: remote '$REMOTE_NAME' not found" >&2
+            exit 1
+        fi
+        return
+    fi
+
+    # Try origin first
+    if git remote get-url origin &>/dev/null; then
+        REMOTE_NAME="origin"
+        return
+    fi
+
+    # Fall back to sole remote
+    local remotes
+    remotes=("${(@f)$(git remote)}")
+    # zsh (@f) splitting on empty output produces one empty element
+    if [[ ${#remotes[@]} -eq 0 || (${#remotes[@]} -eq 1 && -z "${remotes[1]}") ]]; then
+        echo "error: no remotes configured" >&2
+        exit 1
+    elif [[ ${#remotes[@]} -eq 1 ]]; then
+        REMOTE_NAME="${remotes[1]}"
+        return
+    else
+        echo "error: multiple remotes found and no origin; use --remote to pick one" >&2
+        exit 1
+    fi
+}
+
+resolve_remote
+REMOTE_URL=$(git remote get-url "$REMOTE_NAME")
+
+# --- URL parsing ---
+# Outputs: HOST_TYPE (github|azdo), WEB_BASE_URL
+parse_remote_url() {
+    local url="$1"
+
+    # Strip trailing .git
+    url="${url%.git}"
+
+    # GitHub HTTPS: https://github.com/owner/repo
+    if [[ "$url" =~ ^https://github\.com/ ]]; then
+        HOST_TYPE="github"
+        WEB_BASE_URL="$url"
+        return
+    fi
+
+    # GitHub SSH: git@github.com:owner/repo
+    if [[ "$url" =~ ^git@github\.com: ]]; then
+        HOST_TYPE="github"
+        local path="${url#git@github.com:}"
+        WEB_BASE_URL="https://github.com/${path}"
+        return
+    fi
+
+    # Azure DevOps modern HTTPS: https://dev.azure.com/org/project/_git/repo
+    if [[ "$url" =~ ^https://dev\.azure\.com/ ]]; then
+        HOST_TYPE="azdo"
+        WEB_BASE_URL="$url"
+        return
+    fi
+
+    # Azure DevOps legacy HTTPS: https://org.visualstudio.com/project/_git/repo
+    if [[ "$url" =~ ^https://([^.]+)\.visualstudio\.com/ ]]; then
+        HOST_TYPE="azdo"
+        local org="${match[1]}"
+        local path="${url#https://${org}.visualstudio.com/}"
+        WEB_BASE_URL="https://dev.azure.com/${org}/${path}"
+        return
+    fi
+
+    # Azure DevOps SSH: git@ssh.dev.azure.com:v3/org/project/repo
+    if [[ "$url" =~ ^git@ssh\.dev\.azure\.com:v3/ ]]; then
+        HOST_TYPE="azdo"
+        local path="${url#git@ssh.dev.azure.com:v3/}"
+        # path is org/project/repo — need to insert _git/
+        local org="${path%%/*}"
+        local rest="${path#*/}"
+        local project="${rest%%/*}"
+        local repo="${rest#*/}"
+        WEB_BASE_URL="https://dev.azure.com/${org}/${project}/_git/${repo}"
+        return
+    fi
+
+    echo "error: unsupported remote URL format: $url" >&2
+    exit 1
+}
+
+HOST_TYPE=""
+WEB_BASE_URL=""
+parse_remote_url "$REMOTE_URL"
+
+# --- Build final URL ---
+FINAL_URL="$WEB_BASE_URL"
+
+if [[ "$SUBCOMMAND" == "pr" ]]; then
+    # Get current branch
+    CURRENT_BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null) || {
+        echo "error: not on a branch (detached HEAD)" >&2
+        exit 1
+    }
+
+    # Get default branch
+    DEFAULT_BRANCH=""
+    if git symbolic-ref "refs/remotes/${REMOTE_NAME}/HEAD" &>/dev/null; then
+        DEFAULT_BRANCH=$(git symbolic-ref "refs/remotes/${REMOTE_NAME}/HEAD" 2>/dev/null)
+        DEFAULT_BRANCH="${DEFAULT_BRANCH##*/}"
+    fi
+
+    if [[ -n "$DEFAULT_BRANCH" && "$CURRENT_BRANCH" == "$DEFAULT_BRANCH" ]]; then
+        echo "Already on the default branch ($DEFAULT_BRANCH). Run 'git go' without 'pr' to open the repo." >&2
+        exit 1
+    fi
+
+    if [[ "$HOST_TYPE" == "github" ]]; then
+        FINAL_URL="${WEB_BASE_URL}/compare/${CURRENT_BRANCH}?expand=1"
+    elif [[ "$HOST_TYPE" == "azdo" ]]; then
+        FINAL_URL="${WEB_BASE_URL}/pullrequestcreate?sourceRef=${CURRENT_BRANCH}"
+    fi
+fi
+
+# --- Open or print ---
+if $DRY_RUN; then
+    echo "$FINAL_URL"
+else
+    open "$FINAL_URL"
+fi
