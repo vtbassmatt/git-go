@@ -99,6 +99,9 @@ parse_remote_url() {
     # Strip trailing .git
     url="${url%.git}"
 
+    # Strip user@ from HTTPS URLs (e.g. https://org@dev.azure.com/...)
+    url="${url/#https:\/\/*@/https://}"
+
     # GitHub HTTPS: https://github.com/owner/repo
     if [[ "$url" =~ ^https://github\.com/ ]]; then
         HOST_TYPE="github"
