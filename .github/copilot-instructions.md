@@ -32,13 +32,16 @@ Key responsibilities:
 
 ## Testing
 
-No test framework. Use `--dry-run` to print the URL instead of opening the browser:
+Run the test suite:
 
 ```sh
-# Test in a repo with a known remote
+./test-git-go
+```
+
+To test a single scenario manually, use `--dry-run` to print the URL instead of opening the browser:
+
+```sh
 ./git-go --dry-run
 ./git-go --dry-run pr
 ./git-go --dry-run --remote upstream
 ```
-
-For URL parsing, create a temp repo with `git init`, add remotes with `git remote add`, and verify `--dry-run` output.

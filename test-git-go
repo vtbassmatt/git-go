@@ -1,0 +1,222 @@
+#!/bin/zsh
+# Test suite for git-go
+# Run: ./test-git-go
+
+set -uo pipefail
+
+SCRIPT="$(cd "$(dirname "$0")" && pwd)/git-go"
+PASS=0
+FAIL=0
+TMPDIR_BASE=$(mktemp -d)
+
+cleanup() { rm -rf "$TMPDIR_BASE"; }
+trap cleanup EXIT
+
+# Create a fresh test repo and cd into it
+setup_repo() {
+    local dir="$TMPDIR_BASE/$(uuidgen)"
+    mkdir -p "$dir"
+    cd "$dir"
+    git init -b main . >/dev/null 2>&1
+    git commit --allow-empty -m "init" >/dev/null 2>&1
+}
+
+assert_output() {
+    local test_name="$1" expected="$2" actual="$3"
+    if [[ "$actual" == "$expected" ]]; then
+        echo "  PASS: $test_name"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL: $test_name"
+        echo "    expected: $expected"
+        echo "    actual:   $actual"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+assert_exit_code() {
+    local test_name="$1" expected="$2" actual="$3"
+    if [[ "$actual" == "$expected" ]]; then
+        echo "  PASS: $test_name"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL: $test_name"
+        echo "    expected exit code: $expected"
+        echo "    actual exit code:   $actual"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+assert_stderr_contains() {
+    local test_name="$1" pattern="$2" stderr="$3"
+    if [[ "$stderr" == *"$pattern"* ]]; then
+        echo "  PASS: $test_name"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL: $test_name"
+        echo "    expected stderr to contain: $pattern"
+        echo "    actual stderr: $stderr"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+# ============================================================
+echo "=== URL Parsing ==="
+# ============================================================
+
+echo "GitHub HTTPS:"
+setup_repo
+git remote add origin https://github.com/owner/repo.git
+assert_output "with .git suffix" "https://github.com/owner/repo" "$($SCRIPT --dry-run)"
+
+setup_repo
+git remote add origin https://github.com/owner/repo
+assert_output "without .git suffix" "https://github.com/owner/repo" "$($SCRIPT --dry-run)"
+
+echo "GitHub SSH:"
+setup_repo
+git remote add origin git@github.com:owner/repo.git
+assert_output "with .git suffix" "https://github.com/owner/repo" "$($SCRIPT --dry-run)"
+
+setup_repo
+git remote add origin git@github.com:owner/repo
+assert_output "without .git suffix" "https://github.com/owner/repo" "$($SCRIPT --dry-run)"
+
+echo "Azure DevOps modern HTTPS:"
+setup_repo
+git remote add origin https://dev.azure.com/org/project/_git/repo
+assert_output "basic" "https://dev.azure.com/org/project/_git/repo" "$($SCRIPT --dry-run)"
+
+echo "Azure DevOps HTTPS with credential prefix:"
+setup_repo
+git remote add origin https://org@dev.azure.com/org/project/_git/repo
+assert_output "user@ stripped" "https://dev.azure.com/org/project/_git/repo" "$($SCRIPT --dry-run)"
+
+echo "Azure DevOps legacy HTTPS:"
+setup_repo
+git remote add origin https://org.visualstudio.com/project/_git/repo
+assert_output "converted to modern" "https://dev.azure.com/org/project/_git/repo" "$($SCRIPT --dry-run)"
+
+echo "Azure DevOps SSH:"
+setup_repo
+git remote add origin git@ssh.dev.azure.com:v3/org/project/repo
+assert_output "converted to HTTPS" "https://dev.azure.com/org/project/_git/repo" "$($SCRIPT --dry-run)"
+
+# ============================================================
+echo ""
+echo "=== Remote Resolution ==="
+# ============================================================
+
+echo "Origin preferred:"
+setup_repo
+git remote add origin https://github.com/owner/repo.git
+git remote add upstream https://github.com/upstream/repo.git
+assert_output "picks origin over upstream" "https://github.com/owner/repo" "$($SCRIPT --dry-run)"
+
+echo "Sole non-origin remote:"
+setup_repo
+git remote add upstream https://github.com/upstream/repo.git
+assert_output "falls back to sole remote" "https://github.com/upstream/repo" "$($SCRIPT --dry-run)"
+
+echo "--remote flag:"
+setup_repo
+git remote add origin https://github.com/owner/repo.git
+git remote add fork https://github.com/fork/repo.git
+assert_output "uses specified remote" "https://github.com/fork/repo" "$($SCRIPT --remote fork --dry-run)"
+
+echo "No remotes:"
+setup_repo
+local output stderr_output
+stderr_output=$($SCRIPT --dry-run 2>&1 >/dev/null) || true
+assert_stderr_contains "errors with message" "no remotes configured" "$stderr_output"
+
+echo "Multiple remotes, no origin:"
+setup_repo
+git remote add upstream https://github.com/upstream/repo.git
+git remote add fork https://github.com/fork/repo.git
+stderr_output=$($SCRIPT --dry-run 2>&1 >/dev/null) || true
+assert_stderr_contains "errors with message" "multiple remotes found" "$stderr_output"
+
+echo "Nonexistent --remote:"
+setup_repo
+git remote add origin https://github.com/owner/repo.git
+stderr_output=$($SCRIPT --remote bogus --dry-run 2>&1 >/dev/null) || true
+assert_stderr_contains "errors with message" "remote 'bogus' not found" "$stderr_output"
+
+# ============================================================
+echo ""
+echo "=== PR Subcommand ==="
+# ============================================================
+
+echo "GitHub PR:"
+setup_repo
+git remote add origin https://github.com/owner/repo.git
+git checkout -b feature/thing >/dev/null 2>&1
+assert_output "creates compare URL" \
+    "https://github.com/owner/repo/compare/feature/thing?expand=1" \
+    "$($SCRIPT --dry-run pr)"
+
+echo "Azure DevOps PR:"
+setup_repo
+git remote add origin https://dev.azure.com/org/project/_git/repo
+git checkout -b feature/thing >/dev/null 2>&1
+assert_output "creates pullrequestcreate URL" \
+    "https://dev.azure.com/org/project/_git/repo/pullrequestcreate?sourceRef=feature/thing" \
+    "$($SCRIPT --dry-run pr)"
+
+echo "PR on default branch:"
+setup_repo
+git remote add origin https://github.com/owner/repo.git
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main 2>/dev/null
+stderr_output=$($SCRIPT --dry-run pr 2>&1 >/dev/null) || true
+assert_stderr_contains "errors on default branch" "Already on the default branch" "$stderr_output"
+
+echo "PR with --remote:"
+setup_repo
+git remote add origin https://github.com/owner/repo.git
+git remote add upstream https://github.com/upstream/repo.git
+git checkout -b feature/thing >/dev/null 2>&1
+assert_output "uses specified remote for PR" \
+    "https://github.com/upstream/repo/compare/feature/thing?expand=1" \
+    "$($SCRIPT --dry-run --remote upstream pr)"
+
+echo "PR with --remote after pr:"
+setup_repo
+git remote add origin https://github.com/owner/repo.git
+git remote add upstream https://github.com/upstream/repo.git
+git checkout -b feature/thing >/dev/null 2>&1
+assert_output "arg order: pr --remote" \
+    "https://github.com/upstream/repo/compare/feature/thing?expand=1" \
+    "$($SCRIPT --dry-run pr --remote upstream)"
+
+# ============================================================
+echo ""
+echo "=== Argument Parsing ==="
+# ============================================================
+
+echo "--help:"
+setup_repo
+local help_output
+help_output=$($SCRIPT --help)
+assert_stderr_contains "shows usage" "Usage: git go" "$help_output"
+
+echo "Unknown argument:"
+setup_repo
+git remote add origin https://github.com/owner/repo.git
+local exit_code=0
+$SCRIPT --dry-run --bogus 2>/dev/null || exit_code=$?
+assert_exit_code "exits non-zero" "1" "$exit_code"
+
+echo "--remote without value:"
+setup_repo
+git remote add origin https://github.com/owner/repo.git
+exit_code=0
+$SCRIPT --remote 2>/dev/null || exit_code=$?
+assert_exit_code "exits non-zero" "1" "$exit_code"
+
+# ============================================================
+echo ""
+echo "==============================="
+echo "Results: $PASS passed, $FAIL failed"
+echo "==============================="
+[[ $FAIL -eq 0 ]]
